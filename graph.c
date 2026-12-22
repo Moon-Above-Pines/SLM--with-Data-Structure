@@ -1,0 +1,886 @@
+#include "graph.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/*
+ * 静态顶点表：20992 个槽位，放在静态存储区。
+ * 数组下标直接对应码点偏移，因此不需要查找字符。
+ */
+static struct Vertex vertices[CJK_COUNT];
+
+/*
+ * 死胡同标记：1 表示该顶点没有指向“真实汉字”的出边。
+ * 用单独数组保存，不修改题目规定的 struct Vertex 字段。
+ */
+static unsigned char dead_end[CJK_COUNT];
+
+/*
+ * “最可能路径”计算用的临时空间。
+ * old_to_new 把原始下标映射为 BFS 压缩后的 0..k-1；
+ * new_to_old 是反方向映射；bfs_queue 是 BFS 队列。
+ */
+static int old_to_new[CJK_COUNT];
+static int new_to_old[CJK_COUNT];
+static int bfs_queue[CJK_COUNT];
+
+static int vertex_count = 0;
+static long edge_count = 0;           /* 总边数，包含结束边 */
+static long character_edge_count = 0; /* 指向真实汉字的边数 */
+static long end_edge_count = 0;       /* 指向 END_VERTEX 的边数 */
+static long transition_total = 0;     /* 转移总次数，包含句尾转移 */
+static int dead_end_count = 0;
+static int generation_verbose = 0;
+
+/*
+ * 从文件中读取一个 UTF-8 字符。
+ * 返回 1 表示读到一个码点（非法序列返回替换符 U+FFFD）；
+ * 返回 0 表示文件结束。
+ */
+static int read_utf8_codepoint(FILE *fp, unsigned long *out_cp)
+{
+    int b0;
+    int b;
+    unsigned long cp;
+    unsigned long min_cp;
+    size_t need;
+    size_t i;
+
+    b0 = fgetc(fp);
+    if (b0 == EOF) {
+        return 0;
+    }
+
+    /* ASCII 字符 */
+    if (b0 < 0x80) {
+        *out_cp = (unsigned long)b0;
+        return 1;
+    }
+
+    /* 根据首字节判断 UTF-8 序列长度 */
+    if ((b0 & 0xE0) == 0xC0) {
+        need = 2;
+        cp = (unsigned long)(b0 & 0x1F);
+        min_cp = 0x80UL;
+    } else if ((b0 & 0xF0) == 0xE0) {
+        need = 3;
+        cp = (unsigned long)(b0 & 0x0F);
+        min_cp = 0x800UL;
+    } else if ((b0 & 0xF8) == 0xF0) {
+        need = 4;
+        cp = (unsigned long)(b0 & 0x07);
+        min_cp = 0x10000UL;
+    } else {
+        *out_cp = 0xFFFDUL; /* 非法首字节 */
+        return 1;
+    }
+
+    for (i = 1; i < need; i++) {
+        b = fgetc(fp);
+        if (b == EOF || (b & 0xC0) != 0x80) {
+            /*
+             * 如果后面的字节不是续字节，把它退回去，
+             * 让下一次循环仍能识别它（例如换行符）。
+             */
+            if (b != EOF) {
+                (void)ungetc(b, fp);
+            }
+            *out_cp = 0xFFFDUL;
+            return 1;
+        }
+        cp = (cp << 6) | (unsigned long)(b & 0x3F);
+    }
+
+    /* 排除过长编码、代理码点和超出 Unicode 范围的码点 */
+    if (cp < min_cp || cp > 0x10FFFFUL ||
+        (cp >= 0xD800UL && cp <= 0xDFFFUL)) {
+        *out_cp = 0xFFFDUL;
+        return 1;
+    }
+
+    *out_cp = cp;
+    return 1;
+}
+
+/*
+ * 标记一个顶点已经出现，并把 3 字节 UTF-8 写入顶点表。
+ * 参数 index 是“码点 - 0x4E00”，不是 Unicode 码点本身。
+ */
+static void mark_vertex(int index)
+{
+    unsigned long cp;
+
+    if (vertices[index].utf8[0] != '\0') {
+        return; /* 之前已经标记过 */
+    }
+
+    cp = CJK_FIRST + (unsigned long)index;
+    vertices[index].utf8[0] = (char)(0xE0u | (cp >> 12));
+    vertices[index].utf8[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    vertices[index].utf8[2] = (char)(0x80u | (cp & 0x3Fu));
+    vertices[index].utf8[3] = '\0';
+
+    vertex_count++;
+}
+
+/*
+ * 添加或合并一条有向边：
+ *   1. 先线性扫描 from 的出边链表，找是否已有 to；
+ *   2. 找到则 freq++，不新建结点；
+ *   3. 找不到则 malloc 一个新边结点，追加到链表末尾。
+ * to == END_VERTEX 时表示句子结束边，同样参与频次和 out_total。
+ */
+static int add_edge(int from, int to)
+{
+    struct Edge *current = vertices[from].first;
+    struct Edge *tail = NULL;
+    struct Edge *edge;
+
+    while (current != NULL) {
+        if (current->to == to) {
+            current->freq++;
+            vertices[from].out_total++;
+            return 1;
+        }
+        tail = current;
+        current = current->next;
+    }
+
+    edge = (struct Edge *)malloc(sizeof(*edge));
+    if (edge == NULL) {
+        return 0;
+    }
+
+    edge->to = to;
+    edge->freq = 1;
+    edge->prob = 0.0;
+    edge->next = NULL;
+
+    if (tail == NULL) {
+        vertices[from].first = edge;
+    } else {
+        tail->next = edge; /* 追加到链表末尾 */
+    }
+
+    vertices[from].out_total++;
+    edge_count++;
+    if (to == END_VERTEX) {
+        end_edge_count++;
+    } else {
+        character_edge_count++;
+    }
+
+    return 1;
+}
+
+/* 给当前句子的最后一个汉字补一条指向 END_VERTEX 的边 */
+static int finish_sentence(int previous)
+{
+    if (previous < 0) {
+        return 1; /* 空句，不需要结束边 */
+    }
+    if (!add_edge(previous, END_VERTEX)) {
+        return 0;
+    }
+    transition_total++;
+    return 1;
+}
+
+/*
+ * 标记死胡同：
+ * 没有指向真实汉字的出边（最多只有指向 END_VERTEX 的边）。
+ * 这种顶点通常就是“只在句末出现”的字。
+ */
+static void mark_dead_ends(void)
+{
+    size_t i;
+
+    dead_end_count = 0;
+    memset(dead_end, 0, sizeof(dead_end));
+
+    for (i = 0; i < CJK_COUNT; i++) {
+        struct Edge *edge;
+        int has_character_edge = 0;
+
+        if (vertices[i].utf8[0] == '\0') {
+            continue;
+        }
+
+        edge = vertices[i].first;
+        while (edge != NULL) {
+            if (edge->to != END_VERTEX) {
+                has_character_edge = 1;
+                break;
+            }
+            edge = edge->next;
+        }
+
+        if (!has_character_edge) {
+            dead_end[i] = 1;
+            dead_end_count++;
+        }
+    }
+}
+
+/*
+ * 归一化：对每条出边计算
+ *     prob = freq / 起点的 out_total
+ * out_total 已经包含指向 END_VERTEX 的句子结束边，所以结束边
+ * 也参与分母。
+ */
+void normalize(void)
+{
+    size_t i;
+
+    for (i = 0; i < CJK_COUNT; i++) {
+        struct Edge *edge;
+
+        if (vertices[i].first == NULL) {
+            continue;
+        }
+
+        if (vertices[i].out_total <= 0) {
+            /* 理论上不会发生；保险起见把概率清空 */
+            for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
+                edge->prob = 0.0;
+            }
+            continue;
+        }
+
+        for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
+            edge->prob = (double)edge->freq /
+                         (double)vertices[i].out_total;
+        }
+    }
+}
+
+int graph_build_from_corpus(const char *path)
+{
+    FILE *fp;
+    unsigned long cp;
+    int previous = -1;
+    int status;
+    int ok = 1;
+
+    graph_free(); /* 允许重复建图，先清空旧图 */
+
+    fp = fopen(path, "rb");
+    if (fp == NULL) {
+        fprintf(stderr, "Cannot open corpus file \"%s\": %s\n",
+                path, strerror(errno));
+        return 0;
+    }
+
+    while ((status = read_utf8_codepoint(fp, &cp)) == 1) {
+        if (cp >= CJK_FIRST && cp <= CJK_LAST) {
+            int current = (int)(cp - CJK_FIRST);
+
+            mark_vertex(current);
+
+            /* previous >= 0 说明前一个字符也是有效汉字 */
+            if (previous >= 0) {
+                if (!add_edge(previous, current)) {
+                    fprintf(stderr, "Out of memory while adding an edge.\n");
+                    ok = 0;
+                    break;
+                }
+                transition_total++;
+            }
+            previous = current;
+        } else if (cp == '\n' || cp == '\r' ||
+                   cp == 0x3002UL || cp == 0xFF01UL || cp == 0xFF1FUL) {
+            /*
+             * 换行或中文句末标点表示句子结束：给最后一个汉字加一条
+             * 结束边。同时处理 LF、CR、CRLF；previous 置 -1 后，
+             * 紧接着的另一个结束符不会再重复添加结束边。
+             * 正常情况下 corpus.txt 已由 clean.c 把句末标点转成换行，
+             * 这里兼容直接手写的带标点语料。
+             */
+            if (!finish_sentence(previous)) {
+                fprintf(stderr, "Out of memory while adding an end edge.\n");
+                ok = 0;
+                break;
+            }
+            previous = -1;
+        } else {
+            /*
+             * ASCII 其他字符、非汉字字符，以及 U+4E00~U+9FFF 之外的字符
+             * 作为分隔符处理，不允许跨过去建立转移边。
+             */
+            previous = -1;
+        }
+    }
+
+    /* 文件最后一行没有换行符时，文件末尾也算句子结束 */
+    if (ok && previous >= 0) {
+        if (!finish_sentence(previous)) {
+            fprintf(stderr, "Out of memory while adding an end edge.\n");
+            ok = 0;
+        }
+    }
+
+    if (ok && ferror(fp)) {
+        fprintf(stderr, "Error while reading \"%s\".\n", path);
+        ok = 0;
+    }
+    if (fclose(fp) != 0) {
+        fprintf(stderr, "Error while closing \"%s\".\n", path);
+        ok = 0;
+    }
+
+    if (!ok) {
+        graph_free();
+        return 0;
+    }
+
+    mark_dead_ends();
+    normalize();
+    return 1;
+}
+
+void graph_free(void)
+{
+    size_t i;
+
+    for (i = 0; i < CJK_COUNT; i++) {
+        struct Edge *edge = vertices[i].first;
+
+        while (edge != NULL) {
+            struct Edge *next = edge->next;
+            free(edge);
+            edge = next;
+        }
+
+        memset(&vertices[i], 0, sizeof(vertices[i]));
+    }
+
+    memset(dead_end, 0, sizeof(dead_end));
+
+    vertex_count = 0;
+    edge_count = 0;
+    character_edge_count = 0;
+    end_edge_count = 0;
+    transition_total = 0;
+    dead_end_count = 0;
+}
+
+/* 统计某个顶点指向真实汉字的出边条数（不把结束边算作出度） */
+static int character_out_degree(int index)
+{
+    const struct Edge *edge = vertices[index].first;
+    int degree = 0;
+
+    while (edge != NULL) {
+        if (edge->to != END_VERTEX) {
+            degree++;
+        }
+        edge = edge->next;
+    }
+
+    return degree;
+}
+
+void graph_print_stats(void)
+{
+    int max_out_degree = 0;
+    int max_out_count = 0;
+    double average_character_out_edges = 0.0;
+    size_t i;
+
+    for (i = 0; i < CJK_COUNT; i++) {
+        int degree;
+
+        if (vertices[i].utf8[0] == '\0') {
+            continue;
+        }
+
+        degree = character_out_degree((int)i);
+        if (degree > max_out_degree) {
+            max_out_degree = degree;
+            max_out_count = 1;
+        } else if (degree == max_out_degree) {
+            max_out_count++;
+        }
+    }
+
+    if (vertex_count > 0) {
+        average_character_out_edges =
+            (double)character_edge_count / (double)vertex_count;
+    }
+
+    printf("Vertices                    : %d\n", vertex_count);
+    printf("Character edges             : %ld\n", character_edge_count);
+    printf("End edges                   : %ld\n", end_edge_count);
+    printf("Total edges                 : %ld\n", edge_count);
+    printf("Transitions (incl. END)     : %ld\n", transition_total);
+
+    printf("Max character out-degree    : %d", max_out_degree);
+    if (vertex_count == 0) {
+        printf(" (no vertices)");
+    } else if (max_out_degree == 0) {
+        printf(" (no character edges; all %d vertices are dead ends)",
+               max_out_count);
+    } else {
+        int printed = 0;
+
+        printf(" (%d char%s:", max_out_count, max_out_count == 1 ? "" : "s");
+        for (i = 0; i < CJK_COUNT; i++) {
+            if (vertices[i].utf8[0] != '\0' &&
+                character_out_degree((int)i) == max_out_degree) {
+                printf("%s%s (U+%04lX)",
+                       printed == 0 ? " " : ", ",
+                       vertices[i].utf8,
+                       CJK_FIRST + (unsigned long)i);
+                printed = 1;
+            }
+        }
+        printf(")");
+    }
+    printf("\n");
+
+    printf("Zero out-degree (dead ends) : %d\n", dead_end_count);
+    printf("Average character out-edges : %.2f per vertex\n",
+           average_character_out_edges);
+}
+
+int graph_is_dead_end(int index)
+{
+    if (index < 0 || index >= (int)CJK_COUNT) {
+        return 0;
+    }
+    return dead_end[index] != 0;
+}
+
+int graph_contains_codepoint(unsigned long cp)
+{
+    if (cp < CJK_FIRST || cp > CJK_LAST) {
+        return 0;
+    }
+    return vertices[(size_t)(cp - CJK_FIRST)].utf8[0] != '\0';
+}
+
+void graph_set_generation_verbose(int enabled)
+{
+    generation_verbose = (enabled != 0);
+}
+
+/*
+ * 在当前顶点的出边链表中线性扫描，按 prob 抽一条边。
+ * 用 rand()/RAND_MAX 得到一个 [0,1] 上的数，累加概率并比较；
+ * 不排序、不二分、不使用堆或优先队列。
+ */
+static const struct Edge *choose_next_edge(int index, double *out_random)
+{
+    const struct Edge *edge = vertices[index].first;
+    const struct Edge *chosen = NULL;
+    double cumulative = 0.0;
+    double random_value = (double)rand() / (double)RAND_MAX;
+
+    *out_random = random_value;
+
+    while (edge != NULL) {
+        cumulative += edge->prob;
+        chosen = edge; /* 兜底：若浮点误差导致累加和略小于 1，选最后一条 */
+        if (random_value < cumulative) {
+            break;
+        }
+        edge = edge->next;
+    }
+
+    return chosen;
+}
+
+void generate(int start_cp, int max_len)
+{
+    int current;
+    char *sentence;
+    size_t byte_length;
+    int length;
+    int step;
+
+    if (max_len <= 0) {
+        fprintf(stderr, "generate: max_len must be positive.\n");
+        return;
+    }
+
+    if ((unsigned long)start_cp < CJK_FIRST ||
+        (unsigned long)start_cp > CJK_LAST) {
+        fprintf(stderr, "generate: start codepoint out of range.\n");
+        return;
+    }
+
+    current = start_cp - (int)CJK_FIRST;
+    if (vertices[current].utf8[0] == '\0') {
+        fprintf(stderr, "generate: start character is not in the graph.\n");
+        return;
+    }
+
+    /* 每个汉字在 UTF-8 中占 3 字节，预留 1 个字节放 '\0' */
+    sentence = (char *)malloc((size_t)max_len * 3u + 1u);
+    if (sentence == NULL) {
+        fprintf(stderr, "generate: out of memory.\n");
+        return;
+    }
+
+    memcpy(sentence, vertices[current].utf8, 3u);
+    byte_length = 3u;
+    length = 1;
+    step = 0;
+
+    if (generation_verbose) {
+        fprintf(stderr, "generate: start=%s (U+%04lX), max_len=%d\n",
+                vertices[current].utf8,
+                CJK_FIRST + (unsigned long)current,
+                max_len);
+    }
+
+    while (length < max_len) {
+        const struct Edge *edge;
+        double random_value;
+        int from;
+
+        /* 死胡同：没有指向真实汉字的出边 */
+        if (dead_end[current]) {
+            if (generation_verbose) {
+                fprintf(stderr, "  dead end at %s (U+%04lX), stop\n",
+                        vertices[current].utf8,
+                        CJK_FIRST + (unsigned long)current);
+            }
+            break;
+        }
+
+        from = current;
+        edge = choose_next_edge(current, &random_value);
+        if (edge == NULL) {
+            if (generation_verbose) {
+                fprintf(stderr, "  no outgoing edge at %s, stop\n",
+                        vertices[from].utf8);
+            }
+            break;
+        }
+
+        step++;
+        if (edge->to == END_VERTEX) {
+            if (generation_verbose) {
+                fprintf(stderr,
+                        "  step %d: %s -> END, prob=%.6f, u=%.6f\n",
+                        step,
+                        vertices[from].utf8,
+                        edge->prob,
+                        random_value);
+            }
+            break;
+        }
+
+        current = edge->to;
+        memcpy(sentence + byte_length, vertices[current].utf8, 3u);
+        byte_length += 3u;
+        length++;
+
+        if (generation_verbose) {
+            fprintf(stderr,
+                    "  step %d: %s -> %s (U+%04lX), prob=%.6f, u=%.6f\n",
+                    step,
+                    vertices[from].utf8,
+                    vertices[current].utf8,
+                    CJK_FIRST + (unsigned long)current,
+                    edge->prob,
+                    random_value);
+        }
+    }
+
+    if (generation_verbose && length >= max_len) {
+        fprintf(stderr, "  max_len reached (%d), stop\n", max_len);
+    }
+
+    sentence[byte_length] = '\0';
+    printf("%s\n", sentence);
+    free(sentence);
+}
+
+int graph_print_most_likely_path(int start_cp, int end_cp)
+{
+    int start_old;
+    int end_old;
+    int start_new;
+    int end_new;
+    int head;
+    int tail;
+    int k;
+    int i;
+    double *dist = NULL;
+    int *prev = NULL;
+    unsigned char *visited = NULL;
+    int *path = NULL;
+    int path_len = 0;
+
+    if ((unsigned long)start_cp < CJK_FIRST ||
+        (unsigned long)start_cp > CJK_LAST ||
+        (unsigned long)end_cp < CJK_FIRST ||
+        (unsigned long)end_cp > CJK_LAST) {
+        fprintf(stderr, "Invalid start or end codepoint.\n");
+        return 0;
+    }
+
+    start_old = start_cp - (int)CJK_FIRST;
+    end_old = end_cp - (int)CJK_FIRST;
+
+    if (vertices[start_old].utf8[0] == '\0') {
+        fprintf(stderr, "Start character U+%04lX is not in the graph.\n",
+                (unsigned long)start_cp);
+        return 0;
+    }
+    if (vertices[end_old].utf8[0] == '\0') {
+        fprintf(stderr, "Target character U+%04lX is not in the graph.\n",
+                (unsigned long)end_cp);
+        return 0;
+    }
+
+    /*
+     * 第一步：从起点 BFS，只沿“真实汉字”边前进，跳过 END_VERTEX。
+     * 同时把可达顶点按发现顺序编号为 0..k-1。
+     */
+    for (i = 0; i < (int)CJK_COUNT; i++) {
+        old_to_new[i] = -1;
+    }
+
+    head = 0;
+    tail = 0;
+    k = 0;
+
+    old_to_new[start_old] = k;
+    new_to_old[k] = start_old;
+    k++;
+    bfs_queue[tail++] = start_old;
+
+    while (head < tail) {
+        int original = bfs_queue[head++];
+        const struct Edge *edge = vertices[original].first;
+
+        while (edge != NULL) {
+            if (edge->to != END_VERTEX) {
+                int target_old = edge->to;
+
+                if (old_to_new[target_old] == -1) {
+                    old_to_new[target_old] = k;
+                    new_to_old[k] = target_old;
+                    k++;
+                    bfs_queue[tail++] = target_old;
+                }
+            }
+            edge = edge->next;
+        }
+    }
+
+    if (old_to_new[end_old] == -1) {
+        fprintf(stderr,
+                "Target character U+%04lX is not reachable from start U+%04lX.\n",
+                (unsigned long)end_cp, (unsigned long)start_cp);
+        return 0;
+    }
+
+    start_new = old_to_new[start_old];
+    end_new = old_to_new[end_old];
+
+    /*
+     * 第二步：只在压缩后的 k 个顶点上跑朴素 Dijkstra。
+     * 每轮线性扫描 dist[] 找未访问的最小值，不使用堆。
+     */
+    dist = (double *)malloc((size_t)k * sizeof(*dist));
+    prev = (int *)malloc((size_t)k * sizeof(*prev));
+    visited = (unsigned char *)malloc((size_t)k * sizeof(*visited));
+    if (dist == NULL || prev == NULL || visited == NULL) {
+        fprintf(stderr, "Not enough memory for Dijkstra.\n");
+        free(dist);
+        free(prev);
+        free(visited);
+        return 0;
+    }
+
+    for (i = 0; i < k; i++) {
+        dist[i] = INFINITY;
+        prev[i] = -1;
+        visited[i] = 0;
+    }
+    dist[start_new] = 0.0;
+
+    for (i = 0; i < k; i++) {
+        int u = -1;
+        double best = INFINITY;
+        int j;
+
+        for (j = 0; j < k; j++) {
+            if (!visited[j] && dist[j] < best) {
+                best = dist[j];
+                u = j;
+            }
+        }
+
+        if (u == -1) {
+            break;
+        }
+
+        visited[u] = 1;
+        if (u == end_new) {
+            break;
+        }
+
+        {
+            int original = new_to_old[u];
+            const struct Edge *edge = vertices[original].first;
+
+            while (edge != NULL) {
+                if (edge->to != END_VERTEX) {
+                    int v_new = old_to_new[edge->to];
+
+                    if (v_new >= 0 && !visited[v_new] &&
+                        edge->prob > 0.0) {
+                        double weight = -log(edge->prob);
+                        double candidate = dist[u] + weight;
+
+                        if (candidate < dist[v_new]) {
+                            dist[v_new] = candidate;
+                            prev[v_new] = u;
+                        }
+                    }
+                }
+                edge = edge->next;
+            }
+        }
+    }
+
+    if (!visited[end_new] || dist[end_new] == INFINITY) {
+        fprintf(stderr,
+                "Target character U+%04lX is not reachable from start U+%04lX.\n",
+                (unsigned long)end_cp, (unsigned long)start_cp);
+        free(dist);
+        free(prev);
+        free(visited);
+        return 0;
+    }
+
+    path = (int *)malloc((size_t)k * sizeof(*path));
+    if (path == NULL) {
+        fprintf(stderr, "Not enough memory for path reconstruction.\n");
+        free(dist);
+        free(prev);
+        free(visited);
+        return 0;
+    }
+
+    /*
+     * 沿 prev 反向回溯到起点；循环次数最多为 k，
+     * 防止任何异常情况下出现死循环。
+     */
+    {
+        int v = end_new;
+
+        while (v != -1 && path_len < k) {
+            path[path_len++] = v;
+            v = prev[v];
+        }
+
+        if (v != -1 || path_len == 0 ||
+            path[path_len - 1] != start_new) {
+            fprintf(stderr, "Internal error while reconstructing path.\n");
+            free(dist);
+            free(prev);
+            free(visited);
+            free(path);
+            return 0;
+        }
+    }
+
+    printf("Path        : ");
+    for (i = path_len - 1; i >= 0; i--) {
+        int original = new_to_old[path[i]];
+        printf("%s", vertices[original].utf8);
+    }
+    printf("\n");
+    printf("Cost        : %.10f\n", dist[end_new]);
+    printf("Probability : %.12g\n", exp(-dist[end_new]));
+
+    free(dist);
+    free(prev);
+    free(visited);
+    free(path);
+    return 1;
+}
+
+void graph_print_vertex_probabilities(int index)
+{
+    const struct Edge *edge;
+    double sum = 0.0;
+
+    if (index < 0 || index >= (int)CJK_COUNT ||
+        vertices[index].utf8[0] == '\0') {
+        printf("Vertex index %d is not present in the graph.\n", index);
+        return;
+    }
+
+    printf("\nVertex %s (U+%04lX): out_total=%ld, dead_end=%s\n",
+           vertices[index].utf8,
+           CJK_FIRST + (unsigned long)index,
+           vertices[index].out_total,
+           dead_end[index] ? "yes" : "no");
+
+    edge = vertices[index].first;
+    if (edge == NULL) {
+        printf("  (no outgoing edges)\n");
+        return;
+    }
+
+    while (edge != NULL) {
+        if (edge->to == END_VERTEX) {
+            printf("  -> END                  freq=%ld prob=%.6f\n",
+                   edge->freq, edge->prob);
+        } else {
+            printf("  -> %s (U+%04lX) freq=%ld prob=%.6f\n",
+                   vertices[edge->to].utf8,
+                   CJK_FIRST + (unsigned long)edge->to,
+                   edge->freq, edge->prob);
+        }
+        sum += edge->prob;
+        edge = edge->next;
+    }
+
+    printf("  probability sum = %.12f\n", sum);
+}
+
+int graph_get_vertex_count(void)
+{
+    return vertex_count;
+}
+
+long graph_get_edge_count(void)
+{
+    return edge_count;
+}
+
+long graph_get_character_edge_count(void)
+{
+    return character_edge_count;
+}
+
+long graph_get_end_edge_count(void)
+{
+    return end_edge_count;
+}
+
+long graph_get_transition_total(void)
+{
+    return transition_total;
+}
+
+int graph_get_dead_end_count(void)
+{
+    return dead_end_count;
+}
+
+struct Vertex *graph_get_vertices(void)
+{
+    return vertices;
+}
