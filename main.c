@@ -13,6 +13,13 @@
 
 #define DEFAULT_SEED 1u
 
+/* 图中允许的字符：U+4E00~U+9FFF 汉字，以及中文逗号 U+FF0C */
+static int is_supported_codepoint(unsigned long cp)
+{
+    return (cp >= CJK_FIRST && cp <= CJK_LAST) ||
+           cp == COMMA_CODEPOINT;
+}
+
 static void print_usage(const char *program)
 {
     fprintf(stderr,
@@ -41,7 +48,7 @@ static int parse_hex_codepoint(const char *text, unsigned long *out_cp)
     if (text == end || *end != '\0' || errno != 0) {
         return 0;
     }
-    if (value < CJK_FIRST || value > CJK_LAST) {
+    if (!is_supported_codepoint(value)) {
         return 0;
     }
 
@@ -50,9 +57,9 @@ static int parse_hex_codepoint(const char *text, unsigned long *out_cp)
 }
 
 /*
- * 解析一个 UTF-8 编码的 3 字节汉字。
+ * 解析一个 UTF-8 编码的 3 字节汉字或中文逗号。
  */
-static int parse_utf8_hanzi(const char *text, unsigned long *out_cp)
+static int parse_utf8_graph_char(const char *text, unsigned long *out_cp)
 {
     const unsigned char *s = (const unsigned char *)text;
     unsigned long cp;
@@ -68,7 +75,7 @@ static int parse_utf8_hanzi(const char *text, unsigned long *out_cp)
          ((unsigned long)(s[1] & 0x3Fu) << 6) |
          (unsigned long)(s[2] & 0x3Fu);
 
-    if (cp < CJK_FIRST || cp > CJK_LAST) {
+    if (!is_supported_codepoint(cp)) {
         return 0;
     }
 
@@ -82,13 +89,14 @@ static int parse_utf8_hanzi(const char *text, unsigned long *out_cp)
  * 这里再尝试一次 ACP 到 Unicode 的转换，方便直接写：
  *     graph.exe generate 你 5 30 -v
  */
-static int parse_ansi_hanzi(const char *text, unsigned long *out_cp)
+static int parse_ansi_graph_char(const char *text, unsigned long *out_cp)
 {
     wchar_t wide[4];
     int count;
 
     count = MultiByteToWideChar(CP_ACP, 0, text, -1, wide, 4);
-    if (count == 2 && wide[0] >= 0x4E00 && wide[0] <= 0x9FFF) {
+    if (count == 2 &&
+        is_supported_codepoint((unsigned long)wide[0])) {
         *out_cp = (unsigned long)wide[0];
         return 1;
     }
@@ -97,21 +105,21 @@ static int parse_ansi_hanzi(const char *text, unsigned long *out_cp)
 #endif
 
 /*
- * 起始汉字支持三种写法：
+ * 起始字符支持三种写法：
  *   1. 十六进制码点：4F60、0x4F60、U+4F60；
- *   2. UTF-8 的一个中文字符；
- *   3. Windows 下命令行传入的 ANSI/GBK 编码中文字符。
+ *   2. UTF-8 的一个汉字或中文逗号；
+ *   3. Windows 下命令行传入的 ANSI/GBK 编码汉字或逗号。
  */
 static int parse_start_codepoint(const char *text, unsigned long *out_cp)
 {
     if (parse_hex_codepoint(text, out_cp)) {
         return 1;
     }
-    if (parse_utf8_hanzi(text, out_cp)) {
+    if (parse_utf8_graph_char(text, out_cp)) {
         return 1;
     }
 #ifdef _WIN32
-    if (parse_ansi_hanzi(text, out_cp)) {
+    if (parse_ansi_graph_char(text, out_cp)) {
         return 1;
     }
 #endif
@@ -239,7 +247,7 @@ int main(int argc, char *argv[])
 
         if (!parse_start_codepoint(argv[argi], &start_cp)) {
             fprintf(stderr,
-                    "Invalid start character/codepoint \"%s\"; use a Chinese character or hex U+XXXX.\n",
+                    "Invalid start character/codepoint \"%s\"; use a Chinese character, comma, or hex U+XXXX.\n",
                     argv[argi]);
             return 1;
         }
@@ -294,13 +302,13 @@ int main(int argc, char *argv[])
         }
         if (!parse_start_codepoint(argv[argi], &start_cp)) {
             fprintf(stderr,
-                    "Invalid start character/codepoint \"%s\"; use a Chinese character or hex U+XXXX.\n",
+                    "Invalid start character/codepoint \"%s\"; use a Chinese character, comma, or hex U+XXXX.\n",
                     argv[argi]);
             return 1;
         }
         if (!parse_start_codepoint(argv[argi + 1], &end_cp)) {
             fprintf(stderr,
-                    "Invalid end character/codepoint \"%s\"; use a Chinese character or hex U+XXXX.\n",
+                    "Invalid end character/codepoint \"%s\"; use a Chinese character, comma, or hex U+XXXX.\n",
                     argv[argi + 1]);
             return 1;
         }
@@ -322,15 +330,19 @@ int main(int argc, char *argv[])
 
         for (i = argi; i < argc; i++) {
             unsigned long cp;
+            int vertex_index;
 
             if (!parse_start_codepoint(argv[i], &cp)) {
                 fprintf(stderr,
-                        "Invalid character/codepoint \"%s\"; use a Chinese character or hex U+XXXX.\n",
+                        "Invalid character/codepoint \"%s\"; use a Chinese character, comma, or hex U+XXXX.\n",
                         argv[i]);
                 graph_free();
                 return 1;
             }
-            graph_print_vertex_probabilities((int)(cp - CJK_FIRST));
+            vertex_index = (cp == COMMA_CODEPOINT)
+                               ? COMMA_INDEX
+                               : (int)(cp - CJK_FIRST);
+            graph_print_vertex_probabilities(vertex_index);
         }
     } else if (mode == 2) {
         if (!graph_contains_codepoint(start_cp)) {

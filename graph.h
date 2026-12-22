@@ -6,14 +6,21 @@
  *
  * 顶点用汉字在 U+4E00~U+9FFF 中的码点直接定址：
  *     下标 = 码点 - CJK_FIRST
- * 共 20992 个槽位，不做字符串查找，不用哈希表。
+ * 共 20992 个汉字槽位。
+ *
+ * 另外把中文逗号 U+FF0C 当作普通顶点，放在下标 20992
+ * （COMMA_INDEX）的位置；不做字符串查找，不用哈希表。
  */
 #define CJK_FIRST 0x4E00UL
 #define CJK_LAST  0x9FFFUL
 #define CJK_COUNT (CJK_LAST - CJK_FIRST + 1UL)
 
+#define COMMA_CODEPOINT 0xFF0CUL
+#define COMMA_INDEX ((int)CJK_COUNT)
+#define VERTEX_SLOTS (CJK_COUNT + 1UL)
+
 /*
- * 句子结束标记。它不是一个真实汉字，不占用 vertices[] 的下标，
+ * 句子结束标记。它不是一个真实顶点，不占用 vertices[] 的下标，
  * 只作为特殊边的 to 值出现：edge->to == END_VERTEX。
  */
 #define END_VERTEX (-1)
@@ -31,7 +38,7 @@ struct Edge {
 
 /*
  * 顶点：
- *   utf8     保存这个汉字对应的 3 字节 UTF-8，便于打印；
+ *   utf8     保存这个字符（汉字或逗号）对应的 3 字节 UTF-8，便于打印；
  *   out_total 所有出边频次之和（包括指向 END_VERTEX 的结束边）；
  *   first    出边链表表头。
  */
@@ -53,16 +60,16 @@ void normalize(void);
 /*
  * 打印：
  *   - 顶点数、字符边数、结束边数、总边数、转移总次数；
- *   - 字符出度最大值及对应汉字；
+ *   - 字符出度最大值及对应字符；
  *   - 字符出度为 0 的死胡同顶点数；
  *   - 平均每顶点字符出边数。
  */
 void graph_print_stats(void);
 
-/* 查询某个顶点是否为死胡同；index = 码点 - 0x4E00 */
+/* 查询某个顶点是否为死胡同；index 是顶点表下标（含 COMMA_INDEX） */
 int graph_is_dead_end(int index);
 
-/* 查询某个汉字码点是否在图中出现过 */
+/* 查询某个汉字/中文逗号码点是否在图中出现过 */
 int graph_contains_codepoint(unsigned long cp);
 
 /*
@@ -75,8 +82,9 @@ void graph_print_vertex_probabilities(int index);
 void graph_set_generation_verbose(int enabled);
 
 /*
- * 从 start_cp 对应的汉字出发生成一句，最多 max_len 个汉字
- * （包含起始汉字）。遇到 END_VERTEX、死胡同或达到 max_len 时停止。
+ * 从 start_cp 对应的字符（汉字或中文逗号）出发生成一句，
+ * 最多 max_len 个字符（包含起始字符）。
+ * 遇到 END_VERTEX、死胡同或达到 max_len 时停止。
  * 生成结果打印到 stdout；-v 的调试信息打印到 stderr。
  */
 void generate(int start_cp, int max_len);

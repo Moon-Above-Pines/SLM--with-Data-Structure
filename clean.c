@@ -8,10 +8,11 @@
  *     clean.exe 输入文件.txt
  *
  * 清洗规则：
- *   1. 保留 3 字节汉字（UTF-8 首字节为 0xE0~0xEF 的 CJK 汉字）；
+ *   1. 保留 3 字节汉字（UTF-8 首字节为 0xE0~0xEF 的 CJK 汉字），
+ *      并把中文逗号“，”（U+FF0C）也保留为普通字符；
  *   2. ASCII 字母、数字、标点、空格、换行全部丢弃；
  *   3. “。”“！”“？”作为句子结束符，输出换行；
- *   4. “，”“、”直接丢弃；
+ *   4. 中文逗号“，”保留；顿号“、”直接丢弃；
  *   5. 其他非汉字符号（中文引号、书名号、全角符号等）也丢弃；
  *   6. 文件开头的 UTF-8 BOM 会被跳过，不会混进语料。
  *
@@ -50,10 +51,10 @@ static int is_sentence_end(unsigned long cp)
     return cp == 0x3002UL || cp == 0xFF01UL || cp == 0xFF1FUL;
 }
 
-/* 中文逗号、顿号：，、 */
-static int is_pause_punctuation(unsigned long cp)
+/* 顿号：、 */
+static int is_dunhao(unsigned long cp)
 {
-    return cp == 0xFF0CUL || cp == 0x3001UL;
+    return cp == 0x3001UL;
 }
 
 /* 把“解码后的字符”归为保留、句子结束或丢弃三类 */
@@ -62,10 +63,10 @@ static int classify_character(unsigned long cp)
     if (is_sentence_end(cp)) {
         return CHAR_SENTENCE_END;
     }
-    if (is_pause_punctuation(cp)) {
-        return CHAR_DROP; /* 逗号、顿号直接丢弃 */
+    if (is_dunhao(cp)) {
+        return CHAR_DROP; /* 顿号直接丢弃 */
     }
-    if (is_chinese_char(cp)) {
+    if (is_chinese_char(cp) || cp == 0xFF0CUL) {
         return CHAR_KEEP;
     }
     return CHAR_DROP; /* ASCII、其他汉字区外字符、全角符号等全部丢弃 */
