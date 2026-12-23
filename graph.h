@@ -118,6 +118,20 @@ void graph_set_generation_verbose(int enabled);
 void generate(int start_cp, int max_len);
 
 /*
+ * 从多字前缀 prefix_cps[0..prefix_len-1] 出发续写，
+ * 最多 max_len 个字符（包含前缀本身）。
+ * 前缀原样输出，不参与抽样；从最后一个字之后开始预测：
+ *   - 前缀长度 >= 2：优先用二阶分布 P(下一个字 | 前两个字)，
+ *     当前缀最后两个字没有对应边时回退到最后一个字的一阶分布；
+ *   - 前缀长度为 1：沿用 BOS 分布，其次一阶分布。
+ * 之后每一步优先用二阶分布，二阶不存在时回退一阶。
+ * 前缀中有任何字符不在图中会报错并返回，不输出句子。
+ * 生成结果打印到 stdout；-v 的调试信息打印到 stderr。
+ */
+void generate_from_prefix(const unsigned long *prefix_cps,
+                          int prefix_len, int max_len);
+
+/*
  * 求 start_cp 到 end_cp 的最可能路径：
  *   - 边代价 w = -log(prob)，路径代价为各边代价之和；
  *   - 先用 BFS 收集起点可达的顶点并压缩编号；

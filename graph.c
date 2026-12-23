@@ -869,49 +869,77 @@ static const struct TriEdge *choose_next_tri_list(
     return chosen;
 }
 
-void generate(int start_cp, int max_len)
+void generate_from_prefix(const unsigned long *prefix_cps,
+                          int prefix_len, int max_len)
 {
     int current;
     const struct Edge *state_edge;
     char *sentence;
     size_t byte_length;
+    size_t capacity_chars;
     int length;
     int step;
+    int i;
 
     if (max_len <= 0) {
         fprintf(stderr, "generate: max_len must be positive.\n");
         return;
     }
-
-    current = codepoint_to_index((unsigned long)start_cp);
-    if (current < 0) {
-        fprintf(stderr, "generate: start codepoint out of range.\n");
+    if (prefix_len <= 0) {
+        fprintf(stderr, "generate: prefix must contain at least one character.\n");
         return;
     }
 
-    if (vertices[current].utf8[0] == '\0') {
-        fprintf(stderr, "generate: start character is not in the graph.\n");
-        return;
+    /* 先确认前缀中的每个字符都在图中 */
+    for (i = 0; i < prefix_len; i++) {
+        int index = codepoint_to_index(prefix_cps[i]);
+
+        if (index < 0 || vertices[index].utf8[0] == '\0') {
+            fprintf(stderr,
+                    "generate: character U+%04lX at position %d is not in the graph.\n",
+                    prefix_cps[i], i + 1);
+            return;
+        }
     }
 
-    /* 汉字和中文逗号在 UTF-8 中都占 3 字节，预留 1 个字节放 '\0' */
-    sentence = (char *)malloc((size_t)max_len * 3u + 1u);
+    /* 汉字和中文逗号在 UTF-8 中都占 3 字节，预留 1 个字节放 '\0'。
+     * 前缀可能比 max_len 还长，此时原样输出前缀，所以缓冲区取两者较大值。 */
+    capacity_chars = (size_t)((prefix_len > max_len) ? prefix_len : max_len);
+    sentence = (char *)malloc(capacity_chars * 3u + 1u);
     if (sentence == NULL) {
         fprintf(stderr, "generate: out of memory.\n");
         return;
     }
 
-    memcpy(sentence, vertices[current].utf8, 3u);
-    byte_length = 3u;
-    length = 1;
+    /* 先把给定前缀原样放进结果缓冲区 */
+    byte_length = 0;
+    for (i = 0; i < prefix_len; i++) {
+        int index = codepoint_to_index(prefix_cps[i]);
+
+        memcpy(sentence + byte_length, vertices[index].utf8, 3u);
+        byte_length += 3u;
+    }
+    sentence[byte_length] = '\0';
+    length = prefix_len;
     step = 0;
+    current = codepoint_to_index(prefix_cps[prefix_len - 1]);
+
+    /*
+     * 前缀最后两个字构成当前二阶状态 (a,b)：
+     * 若语料中出现过边 a -> b，则它的 tri_first 就是 P(c | a,b) 的分布。
+     * 若边不存在（前缀跨了一个语料中没见过的二元组），state_edge 为 NULL，
+     * 下一步会自然回退到最后一个字的一阶分布。
+     */
     state_edge = NULL;
+    if (prefix_len >= 2) {
+        int previous_index = codepoint_to_index(prefix_cps[prefix_len - 2]);
+
+        state_edge = find_edge(previous_index, current);
+    }
 
     if (generation_verbose) {
-        fprintf(stderr, "generate: start=%s (U+%04lX), max_len=%d\n",
-                vertices[current].utf8,
-                index_to_codepoint(current),
-                max_len);
+        fprintf(stderr, "generate: prefix=%s (%d chars), max_len=%d\n",
+                sentence, prefix_len, max_len);
     }
 
     while (length < max_len) {
@@ -1041,6 +1069,14 @@ void generate(int start_cp, int max_len)
     sentence[byte_length] = '\0';
     printf("%s\n", sentence);
     free(sentence);
+}
+
+void generate(int start_cp, int max_len)
+{
+    unsigned long prefix[1];
+
+    prefix[0] = (unsigned long)start_cp;
+    generate_from_prefix(prefix, 1, max_len);
 }
 
 int graph_print_most_likely_path(int start_cp, int end_cp)
