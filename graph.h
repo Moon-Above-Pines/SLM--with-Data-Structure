@@ -26,6 +26,18 @@
 #define END_VERTEX (-1)
 
 /*
+ * 二阶模型的三元组边：在某个二字状态 (a,b) 后面再接一个字 c。
+ * to == END_VERTEX 表示在两字状态后结束句子。
+ */
+struct TriEdge {
+    int to;
+    long freq;
+    double prob;
+    double pw;
+    struct TriEdge *next;
+};
+
+/*
  * 一条有向边：to 是目标顶点下标；
  * to == END_VERTEX 时表示指向句子结束标记。
  */
@@ -34,6 +46,7 @@ struct Edge {
     long freq;
     double prob; /* normalize() 之后得到：freq / 起点的 out_total */
     double pw;   /* 温度调整后的采样概率；prob 保留为原始概率 */
+    struct TriEdge *tri_first; /* 二阶模型：这条边后面的下一个字分布 */
     struct Edge *next;
 };
 
@@ -61,7 +74,8 @@ void normalize(void);
 /*
  * 按温度 alpha 计算采样概率：
  *     pw = prob^alpha / sum(prob^alpha)
- * 只修改 Edge.pw，不破坏 Edge.prob。
+ * 同时处理一阶 Edge 和二阶 TriEdge，只修改 pw，
+ * 不破坏原始 prob。
  * alpha 必须大于 0。
  */
 void graph_apply_temperature(double alpha);
@@ -69,6 +83,7 @@ void graph_apply_temperature(double alpha);
 /*
  * 打印：
  *   - 顶点数、字符边数、结束边数、总边数、转移总次数；
+ *   - 二阶三元组边数、三元组转移总次数；
  *   - 字符出度最大值及对应字符；
  *   - 字符出度为 0 的死胡同顶点数；
  *   - 平均每顶点字符出边数。
@@ -93,6 +108,8 @@ void graph_set_generation_verbose(int enabled);
 /*
  * 从 start_cp 对应的字符（汉字或中文逗号）出发生成一句，
  * 最多 max_len 个字符（包含起始字符）。
+ * 第二个字用一阶分布，从第三个字开始用二阶分布：
+ * P(下一个字 | 前两个字)。
  * 遇到 END_VERTEX、死胡同或达到 max_len 时停止。
  * 生成结果打印到 stdout；-v 的调试信息打印到 stderr。
  */
@@ -114,6 +131,8 @@ long graph_get_edge_count(void);
 long graph_get_character_edge_count(void);
 long graph_get_end_edge_count(void);
 long graph_get_transition_total(void);
+long graph_get_trigram_edge_count(void);
+long graph_get_trigram_transition_total(void);
 int graph_get_dead_end_count(void);
 struct Vertex *graph_get_vertices(void);
 

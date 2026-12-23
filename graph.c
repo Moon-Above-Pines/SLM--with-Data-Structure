@@ -32,6 +32,8 @@ static long edge_count = 0;           /* 总边数，包含结束边 */
 static long character_edge_count = 0; /* 指向真实顶点的边数 */
 static long end_edge_count = 0;       /* 指向 END_VERTEX 的边数 */
 static long transition_total = 0;     /* 转移总次数，包含句尾转移 */
+static long tri_edge_count = 0;       /* 二阶三元组边数 */
+static long tri_transition_total = 0; /* 二阶转移总次数 */
 static int dead_end_count = 0;
 static int generation_verbose = 0;
 
@@ -158,7 +160,7 @@ static void mark_vertex(int index)
  *   3. 找不到则 malloc 一个新边结点，追加到链表末尾。
  * to == END_VERTEX 时表示句子结束边，同样参与频次和 out_total。
  */
-static int add_edge(int from, int to)
+static struct Edge *add_edge(int from, int to)
 {
     struct Edge *current = vertices[from].first;
     struct Edge *tail = NULL;
@@ -168,7 +170,7 @@ static int add_edge(int from, int to)
         if (current->to == to) {
             current->freq++;
             vertices[from].out_total++;
-            return 1;
+            return current;
         }
         tail = current;
         current = current->next;
@@ -176,13 +178,14 @@ static int add_edge(int from, int to)
 
     edge = (struct Edge *)malloc(sizeof(*edge));
     if (edge == NULL) {
-        return 0;
+        return NULL;
     }
 
     edge->to = to;
     edge->freq = 1;
     edge->prob = 0.0;
     edge->pw = 0.0;
+    edge->tri_first = NULL;
     edge->next = NULL;
 
     if (tail == NULL) {
@@ -199,19 +202,71 @@ static int add_edge(int from, int to)
         character_edge_count++;
     }
 
+    return edge;
+}
+
+/*
+ * 在一条二字边 (a,b) 的子链表中添加下一个字 c。
+ * 同一个三元组只保留一个结点，频次累加到 freq。
+ */
+static int add_tri_edge(struct Edge *state_edge, int to)
+{
+    struct TriEdge *current = state_edge->tri_first;
+    struct TriEdge *tail = NULL;
+    struct TriEdge *tri;
+
+    while (current != NULL) {
+        if (current->to == to) {
+            current->freq++;
+            return 1;
+        }
+        tail = current;
+        current = current->next;
+    }
+
+    tri = (struct TriEdge *)malloc(sizeof(*tri));
+    if (tri == NULL) {
+        return 0;
+    }
+
+    tri->to = to;
+    tri->freq = 1;
+    tri->prob = 0.0;
+    tri->pw = 0.0;
+    tri->next = NULL;
+
+    if (tail == NULL) {
+        state_edge->tri_first = tri;
+    } else {
+        tail->next = tri;
+    }
+
+    tri_edge_count++;
     return 1;
 }
 
-/* 给当前句子的最后一个字符补一条指向 END_VERTEX 的边 */
-static int finish_sentence(int previous)
+/*
+ * 给当前句子的最后一个字符补一条指向 END_VERTEX 的边；
+ * 如果当前句子的最后两个字形成了一个二元组状态，
+ * 还要在该状态的子链表里补一条 END 边。
+ */
+static int finish_sentence(int previous, struct Edge *previous_edge)
 {
     if (previous < 0) {
         return 1; /* 空句，不需要结束边 */
     }
-    if (!add_edge(previous, END_VERTEX)) {
+    if (add_edge(previous, END_VERTEX) == NULL) {
         return 0;
     }
     transition_total++;
+
+    if (previous_edge != NULL) {
+        if (!add_tri_edge(previous_edge, END_VERTEX)) {
+            return 0;
+        }
+        tri_transition_total++;
+    }
+
     return 1;
 }
 
@@ -252,10 +307,12 @@ static void mark_dead_ends(void)
 }
 
 /*
- * 归一化：对每条出边计算
+ * 归一化：对每条一阶出边计算
  *     prob = freq / 起点的 out_total
  * out_total 已经包含指向 END_VERTEX 的句子结束边，所以结束边
  * 也参与分母。
+ * 每条一阶边还挂着一个二阶子链表，也按同样的方式归一化：
+ *     tri.prob = tri.freq / 该二元组状态的所有后继频次之和
  */
 void normalize(void)
 {
@@ -277,9 +334,22 @@ void normalize(void)
         }
 
         for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
+            struct TriEdge *tri;
+            long tri_total = 0;
+
             edge->prob = (double)edge->freq /
                          (double)vertices[i].out_total;
             edge->pw = edge->prob;
+
+            for (tri = edge->tri_first; tri != NULL; tri = tri->next) {
+                tri_total += tri->freq;
+            }
+            if (tri_total > 0) {
+                for (tri = edge->tri_first; tri != NULL; tri = tri->next) {
+                    tri->prob = (double)tri->freq / (double)tri_total;
+                    tri->pw = tri->prob;
+                }
+            }
         }
     }
 }
@@ -299,7 +369,11 @@ void graph_apply_temperature(double alpha)
         for (i = 0; i < VERTEX_SLOTS; i++) {
             struct Edge *edge;
             for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
+                struct TriEdge *tri;
                 edge->pw = edge->prob;
+                for (tri = edge->tri_first; tri != NULL; tri = tri->next) {
+                    tri->pw = tri->prob;
+                }
             }
         }
         return;
@@ -324,6 +398,27 @@ void graph_apply_temperature(double alpha)
                 edge->pw = edge->prob;
             }
         }
+
+        /* 二阶子链表也按同样的温度公式处理 */
+        for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
+            struct TriEdge *tri;
+            double tri_sum = 0.0;
+
+            for (tri = edge->tri_first; tri != NULL; tri = tri->next) {
+                tri->pw = pow(tri->prob, alpha);
+                tri_sum += tri->pw;
+            }
+
+            if (tri_sum > 0.0) {
+                for (tri = edge->tri_first; tri != NULL; tri = tri->next) {
+                    tri->pw /= tri_sum;
+                }
+            } else {
+                for (tri = edge->tri_first; tri != NULL; tri = tri->next) {
+                    tri->pw = tri->prob;
+                }
+            }
+        }
     }
 }
 
@@ -332,6 +427,7 @@ int graph_build_from_corpus(const char *path)
     FILE *fp;
     unsigned long cp;
     int previous = -1;
+    struct Edge *previous_edge = NULL;
     int status;
     int ok = 1;
 
@@ -352,12 +448,31 @@ int graph_build_from_corpus(const char *path)
 
             /* previous >= 0 说明前一个字符也是有效字符 */
             if (previous >= 0) {
-                if (!add_edge(previous, current)) {
+                struct Edge *edge = add_edge(previous, current);
+
+                if (edge == NULL) {
                     fprintf(stderr, "Out of memory while adding an edge.\n");
                     ok = 0;
                     break;
                 }
                 transition_total++;
+
+                /*
+                 * previous_edge 是“再前一个字 -> 前一个字”的边，
+                 * 它代表二阶状态。当前字正好是这个状态的第三个字。
+                 */
+                if (previous_edge != NULL) {
+                    if (!add_tri_edge(previous_edge, current)) {
+                        fprintf(stderr,
+                                "Out of memory while adding a trigram edge.\n");
+                        ok = 0;
+                        break;
+                    }
+                    tri_transition_total++;
+                }
+                previous_edge = edge;
+            } else {
+                previous_edge = NULL;
             }
             previous = current;
         } else if (cp == '\n' || cp == '\r' ||
@@ -369,24 +484,26 @@ int graph_build_from_corpus(const char *path)
              * 正常情况下 corpus.txt 已由 clean.c 把句末标点转成换行，
              * 这里兼容直接手写的带标点语料。
              */
-            if (!finish_sentence(previous)) {
+            if (!finish_sentence(previous, previous_edge)) {
                 fprintf(stderr, "Out of memory while adding an end edge.\n");
                 ok = 0;
                 break;
             }
             previous = -1;
+            previous_edge = NULL;
         } else {
             /*
              * ASCII 其他字符、顿号、非汉字字符以及其他标点
              * 作为分隔符处理，不允许跨过去建立转移边。
              */
             previous = -1;
+            previous_edge = NULL;
         }
     }
 
     /* 文件最后一行没有换行符时，文件末尾也算句子结束 */
     if (ok && previous >= 0) {
-        if (!finish_sentence(previous)) {
+        if (!finish_sentence(previous, previous_edge)) {
             fprintf(stderr, "Out of memory while adding an end edge.\n");
             ok = 0;
         }
@@ -420,6 +537,14 @@ void graph_free(void)
 
         while (edge != NULL) {
             struct Edge *next = edge->next;
+            struct TriEdge *tri = edge->tri_first;
+
+            while (tri != NULL) {
+                struct TriEdge *tri_next = tri->next;
+                free(tri);
+                tri = tri_next;
+            }
+
             free(edge);
             edge = next;
         }
@@ -434,6 +559,8 @@ void graph_free(void)
     character_edge_count = 0;
     end_edge_count = 0;
     transition_total = 0;
+    tri_edge_count = 0;
+    tri_transition_total = 0;
     dead_end_count = 0;
 }
 
@@ -486,6 +613,8 @@ void graph_print_stats(void)
     printf("End edges                   : %ld\n", end_edge_count);
     printf("Total edges                 : %ld\n", edge_count);
     printf("Transitions (incl. END)     : %ld\n", transition_total);
+    printf("Trigram edges               : %ld\n", tri_edge_count);
+    printf("Trigram transitions         : %ld\n", tri_transition_total);
 
     printf("Max character out-degree    : %d", max_out_degree);
     if (vertex_count == 0) {
@@ -565,9 +694,56 @@ static const struct Edge *choose_next_edge(int index, double *out_random)
     return chosen;
 }
 
+/* 在 from 的一阶出边链表中查找指向 to 的边 */
+static const struct Edge *find_edge(int from, int to)
+{
+    const struct Edge *edge = vertices[from].first;
+
+    while (edge != NULL) {
+        if (edge->to == to) {
+            return edge;
+        }
+        edge = edge->next;
+    }
+
+    return NULL;
+}
+
+/*
+ * 在二阶状态 (a,b) 对应的 TriEdge 子链表中线性扫描抽样。
+ * 子树为空时返回 NULL，调用方回退到一阶模型。
+ */
+static const struct TriEdge *choose_next_tri_edge(
+    const struct Edge *state_edge, double *out_random)
+{
+    const struct TriEdge *tri = state_edge->tri_first;
+    const struct TriEdge *chosen = NULL;
+    double cumulative = 0.0;
+    double random_value;
+
+    if (tri == NULL) {
+        return NULL;
+    }
+
+    random_value = (double)rand() / (double)RAND_MAX;
+    *out_random = random_value;
+
+    while (tri != NULL) {
+        cumulative += tri->pw;
+        chosen = tri;
+        if (random_value < cumulative) {
+            break;
+        }
+        tri = tri->next;
+    }
+
+    return chosen;
+}
+
 void generate(int start_cp, int max_len)
 {
     int current;
+    const struct Edge *state_edge;
     char *sentence;
     size_t byte_length;
     int length;
@@ -600,6 +776,7 @@ void generate(int start_cp, int max_len)
     byte_length = 3u;
     length = 1;
     step = 0;
+    state_edge = NULL;
 
     if (generation_verbose) {
         fprintf(stderr, "generate: start=%s (U+%04lX), max_len=%d\n",
@@ -609,9 +786,11 @@ void generate(int start_cp, int max_len)
     }
 
     while (length < max_len) {
-        const struct Edge *edge;
-        double random_value;
+        const struct Edge *edge = NULL;
+        const struct TriEdge *tri_edge = NULL;
+        double random_value = 0.0;
         int from;
+        int used_order2 = 0;
 
         /* 死胡同：没有指向真实顶点的出边 */
         if (dead_end[current]) {
@@ -624,8 +803,23 @@ void generate(int start_cp, int max_len)
         }
 
         from = current;
-        edge = choose_next_edge(current, &random_value);
-        if (edge == NULL) {
+
+        /*
+         * 如果已经有了二字状态 (a,b)，优先从它挂着的三元组子链表
+         * 中采样第三个字 c；若没有子链表，则回退到一阶分布。
+         */
+        if (state_edge != NULL && state_edge->tri_first != NULL) {
+            tri_edge = choose_next_tri_edge(state_edge, &random_value);
+            if (tri_edge != NULL) {
+                used_order2 = 1;
+            }
+        }
+
+        if (!used_order2) {
+            edge = choose_next_edge(current, &random_value);
+        }
+
+        if (!used_order2 && edge == NULL) {
             if (generation_verbose) {
                 fprintf(stderr, "  no outgoing edge at %s, stop\n",
                         vertices[from].utf8);
@@ -634,32 +828,67 @@ void generate(int start_cp, int max_len)
         }
 
         step++;
-        if (edge->to == END_VERTEX) {
+
+        if (used_order2) {
+            if (tri_edge->to == END_VERTEX) {
+                if (generation_verbose) {
+                    fprintf(stderr,
+                            "  step %d (order 2): %s -> END, prob=%.6f, u=%.6f\n",
+                            step,
+                            vertices[from].utf8,
+                            tri_edge->pw,
+                            random_value);
+                }
+                break;
+            }
+
+            current = tri_edge->to;
+            memcpy(sentence + byte_length, vertices[current].utf8, 3u);
+            byte_length += 3u;
+            length++;
+
             if (generation_verbose) {
                 fprintf(stderr,
-                        "  step %d: %s -> END, prob=%.6f, u=%.6f\n",
+                        "  step %d (order 2): %s -> %s (U+%04lX), prob=%.6f, u=%.6f\n",
                         step,
                         vertices[from].utf8,
+                        vertices[current].utf8,
+                        index_to_codepoint(current),
+                        tri_edge->pw,
+                        random_value);
+            }
+
+            state_edge = find_edge(from, current);
+        } else {
+            if (edge->to == END_VERTEX) {
+                if (generation_verbose) {
+                    fprintf(stderr,
+                            "  step %d (order 1): %s -> END, prob=%.6f, u=%.6f\n",
+                            step,
+                            vertices[from].utf8,
+                            edge->pw,
+                            random_value);
+                }
+                break;
+            }
+
+            current = edge->to;
+            memcpy(sentence + byte_length, vertices[current].utf8, 3u);
+            byte_length += 3u;
+            length++;
+
+            if (generation_verbose) {
+                fprintf(stderr,
+                        "  step %d (order 1): %s -> %s (U+%04lX), prob=%.6f, u=%.6f\n",
+                        step,
+                        vertices[from].utf8,
+                        vertices[current].utf8,
+                        index_to_codepoint(current),
                         edge->pw,
                         random_value);
             }
-            break;
-        }
 
-        current = edge->to;
-        memcpy(sentence + byte_length, vertices[current].utf8, 3u);
-        byte_length += 3u;
-        length++;
-
-        if (generation_verbose) {
-            fprintf(stderr,
-                    "  step %d: %s -> %s (U+%04lX), prob=%.6f, u=%.6f\n",
-                    step,
-                    vertices[from].utf8,
-                    vertices[current].utf8,
-                    index_to_codepoint(current),
-                    edge->pw,
-                    random_value);
+            state_edge = edge;
         }
     }
 
@@ -940,6 +1169,16 @@ long graph_get_end_edge_count(void)
 long graph_get_transition_total(void)
 {
     return transition_total;
+}
+
+long graph_get_trigram_edge_count(void)
+{
+    return tri_edge_count;
+}
+
+long graph_get_trigram_transition_total(void)
+{
+    return tri_transition_total;
 }
 
 int graph_get_dead_end_count(void)
