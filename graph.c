@@ -27,6 +27,13 @@ static int old_to_new[VERTEX_SLOTS];
 static int new_to_old[VERTEX_SLOTS];
 static int bfs_queue[VERTEX_SLOTS];
 
+/*
+ * BOS（句首）上下文：
+ * bos_first[f] 记录“句首第一个字是 f”时，第二个字的分布。
+ * 它和二阶状态 (a,b) 的三元组子链表一样，使用 TriEdge 结点。
+ */
+static struct TriEdge *bos_first[VERTEX_SLOTS];
+
 static int vertex_count = 0;
 static long edge_count = 0;           /* 总边数，包含结束边 */
 static long character_edge_count = 0; /* 指向真实顶点的边数 */
@@ -34,6 +41,8 @@ static long end_edge_count = 0;       /* 指向 END_VERTEX 的边数 */
 static long transition_total = 0;     /* 转移总次数，包含句尾转移 */
 static long tri_edge_count = 0;       /* 二阶三元组边数 */
 static long tri_transition_total = 0; /* 二阶转移总次数 */
+static long bos_edge_count = 0;       /* BOS 边数 */
+static long bos_transition_total = 0; /* BOS 转移总次数 */
 static int dead_end_count = 0;
 static int generation_verbose = 0;
 
@@ -246,6 +255,46 @@ static int add_tri_edge(struct Edge *state_edge, int to)
 }
 
 /*
+ * 添加 BOS 转移：句首第一个字为 first，第二个字为 to。
+ * to == END_VERTEX 表示这一行只有一个字。
+ */
+static int add_bos_edge(int first, int to)
+{
+    struct TriEdge *current = bos_first[first];
+    struct TriEdge *tail = NULL;
+    struct TriEdge *tri;
+
+    while (current != NULL) {
+        if (current->to == to) {
+            current->freq++;
+            return 1;
+        }
+        tail = current;
+        current = current->next;
+    }
+
+    tri = (struct TriEdge *)malloc(sizeof(*tri));
+    if (tri == NULL) {
+        return 0;
+    }
+
+    tri->to = to;
+    tri->freq = 1;
+    tri->prob = 0.0;
+    tri->pw = 0.0;
+    tri->next = NULL;
+
+    if (tail == NULL) {
+        bos_first[first] = tri;
+    } else {
+        tail->next = tri;
+    }
+
+    bos_edge_count++;
+    return 1;
+}
+
+/*
  * 给当前句子的最后一个字符补一条指向 END_VERTEX 的边；
  * 如果当前句子的最后两个字形成了一个二元组状态，
  * 还要在该状态的子链表里补一条 END 边。
@@ -265,6 +314,29 @@ static int finish_sentence(int previous, struct Edge *previous_edge)
             return 0;
         }
         tri_transition_total++;
+    }
+
+    return 1;
+}
+
+/*
+ * 结束当前行：
+ *   - 一阶 END 边；
+ *   - 二阶 END 边；
+ *   - 如果整行只有一个字，还要记录“句首第一个字后直接结束”的 BOS 转移。
+ */
+static int finish_line(int previous, struct Edge *previous_edge,
+                       int first_char, int line_pos)
+{
+    if (!finish_sentence(previous, previous_edge)) {
+        return 0;
+    }
+
+    if (line_pos == 1 && first_char >= 0) {
+        if (!add_bos_edge(first_char, END_VERTEX)) {
+            return 0;
+        }
+        bos_transition_total++;
     }
 
     return 1;
@@ -306,6 +378,25 @@ static void mark_dead_ends(void)
     }
 }
 
+/* 归一化一条二阶链表（三元组状态或 BOS 状态） */
+static void normalize_tri_list(struct TriEdge *first)
+{
+    struct TriEdge *tri;
+    long total = 0;
+
+    for (tri = first; tri != NULL; tri = tri->next) {
+        total += tri->freq;
+    }
+    if (total <= 0) {
+        return;
+    }
+
+    for (tri = first; tri != NULL; tri = tri->next) {
+        tri->prob = (double)tri->freq / (double)total;
+        tri->pw = tri->prob;
+    }
+}
+
 /*
  * 归一化：对每条一阶出边计算
  *     prob = freq / 起点的 out_total
@@ -313,6 +404,7 @@ static void mark_dead_ends(void)
  * 也参与分母。
  * 每条一阶边还挂着一个二阶子链表，也按同样的方式归一化：
  *     tri.prob = tri.freq / 该二元组状态的所有后继频次之和
+ * bos_first[i] 是 BOS 条件分布，同样归一化。
  */
 void normalize(void)
 {
@@ -321,35 +413,56 @@ void normalize(void)
     for (i = 0; i < VERTEX_SLOTS; i++) {
         struct Edge *edge;
 
-        if (vertices[i].first == NULL) {
-            continue;
-        }
-
-        if (vertices[i].out_total <= 0) {
-            /* 理论上不会发生；保险起见把概率清空 */
-            for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
-                edge->prob = 0.0;
-            }
-            continue;
-        }
-
-        for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
-            struct TriEdge *tri;
-            long tri_total = 0;
-
-            edge->prob = (double)edge->freq /
-                         (double)vertices[i].out_total;
-            edge->pw = edge->prob;
-
-            for (tri = edge->tri_first; tri != NULL; tri = tri->next) {
-                tri_total += tri->freq;
-            }
-            if (tri_total > 0) {
-                for (tri = edge->tri_first; tri != NULL; tri = tri->next) {
-                    tri->prob = (double)tri->freq / (double)tri_total;
-                    tri->pw = tri->prob;
+        if (vertices[i].first != NULL) {
+            if (vertices[i].out_total <= 0) {
+                /* 理论上不会发生；保险起见把概率清空 */
+                for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
+                    edge->prob = 0.0;
+                    edge->pw = 0.0;
+                    normalize_tri_list(edge->tri_first);
+                }
+            } else {
+                for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
+                    edge->prob = (double)edge->freq /
+                                 (double)vertices[i].out_total;
+                    edge->pw = edge->prob;
+                    normalize_tri_list(edge->tri_first);
                 }
             }
+        }
+
+        normalize_tri_list(bos_first[i]);
+    }
+}
+
+/* 一条二阶/BOS 链表恢复原概率 */
+static void reset_tri_temperature(struct TriEdge *first)
+{
+    struct TriEdge *tri;
+
+    for (tri = first; tri != NULL; tri = tri->next) {
+        tri->pw = tri->prob;
+    }
+}
+
+/* 对一条二阶/BOS 链表应用温度 */
+static void apply_tri_temperature(struct TriEdge *first, double alpha)
+{
+    struct TriEdge *tri;
+    double sum = 0.0;
+
+    for (tri = first; tri != NULL; tri = tri->next) {
+        tri->pw = pow(tri->prob, alpha);
+        sum += tri->pw;
+    }
+
+    if (sum > 0.0) {
+        for (tri = first; tri != NULL; tri = tri->next) {
+            tri->pw /= sum;
+        }
+    } else {
+        for (tri = first; tri != NULL; tri = tri->next) {
+            tri->pw = tri->prob;
         }
     }
 }
@@ -358,6 +471,7 @@ void normalize(void)
  * 温度调整：
  *     pw_i = prob_i^alpha / sum(prob_j^alpha)
  * 结束边也在这个分母中一起参与。
+ * 同时处理一阶 Edge、二阶三元组链路和 BOS 链路。
  * 原始 prob 不变，方便重复换温度或继续使用 --show / 最可能路径。
  */
 void graph_apply_temperature(double alpha)
@@ -368,13 +482,12 @@ void graph_apply_temperature(double alpha)
         /* 非法温度：退回原始概率，避免出现 NaN */
         for (i = 0; i < VERTEX_SLOTS; i++) {
             struct Edge *edge;
+
             for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
-                struct TriEdge *tri;
                 edge->pw = edge->prob;
-                for (tri = edge->tri_first; tri != NULL; tri = tri->next) {
-                    tri->pw = tri->prob;
-                }
+                reset_tri_temperature(edge->tri_first);
             }
+            reset_tri_temperature(bos_first[i]);
         }
         return;
     }
@@ -399,26 +512,10 @@ void graph_apply_temperature(double alpha)
             }
         }
 
-        /* 二阶子链表也按同样的温度公式处理 */
         for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
-            struct TriEdge *tri;
-            double tri_sum = 0.0;
-
-            for (tri = edge->tri_first; tri != NULL; tri = tri->next) {
-                tri->pw = pow(tri->prob, alpha);
-                tri_sum += tri->pw;
-            }
-
-            if (tri_sum > 0.0) {
-                for (tri = edge->tri_first; tri != NULL; tri = tri->next) {
-                    tri->pw /= tri_sum;
-                }
-            } else {
-                for (tri = edge->tri_first; tri != NULL; tri = tri->next) {
-                    tri->pw = tri->prob;
-                }
-            }
+            apply_tri_temperature(edge->tri_first, alpha);
         }
+        apply_tri_temperature(bos_first[i], alpha);
     }
 }
 
@@ -428,6 +525,8 @@ int graph_build_from_corpus(const char *path)
     unsigned long cp;
     int previous = -1;
     struct Edge *previous_edge = NULL;
+    int first_char = -1;
+    int line_pos = 0;
     int status;
     int ok = 1;
 
@@ -471,8 +570,22 @@ int graph_build_from_corpus(const char *path)
                     tri_transition_total++;
                 }
                 previous_edge = edge;
+
+                /* 当前行读到第二个字：记录 BOS 条件转移 */
+                if (line_pos == 1) {
+                    if (!add_bos_edge(first_char, current)) {
+                        fprintf(stderr,
+                                "Out of memory while adding a BOS edge.\n");
+                        ok = 0;
+                        break;
+                    }
+                    bos_transition_total++;
+                }
+                line_pos++;
             } else {
                 previous_edge = NULL;
+                first_char = current;
+                line_pos = 1;
             }
             previous = current;
         } else if (cp == '\n' || cp == '\r' ||
@@ -484,13 +597,16 @@ int graph_build_from_corpus(const char *path)
              * 正常情况下 corpus.txt 已由 clean.c 把句末标点转成换行，
              * 这里兼容直接手写的带标点语料。
              */
-            if (!finish_sentence(previous, previous_edge)) {
+            if (!finish_line(previous, previous_edge,
+                             first_char, line_pos)) {
                 fprintf(stderr, "Out of memory while adding an end edge.\n");
                 ok = 0;
                 break;
             }
             previous = -1;
             previous_edge = NULL;
+            first_char = -1;
+            line_pos = 0;
         } else {
             /*
              * ASCII 其他字符、顿号、非汉字字符以及其他标点
@@ -498,12 +614,14 @@ int graph_build_from_corpus(const char *path)
              */
             previous = -1;
             previous_edge = NULL;
+            first_char = -1;
+            line_pos = 0;
         }
     }
 
     /* 文件最后一行没有换行符时，文件末尾也算句子结束 */
     if (ok && previous >= 0) {
-        if (!finish_sentence(previous, previous_edge)) {
+        if (!finish_line(previous, previous_edge, first_char, line_pos)) {
             fprintf(stderr, "Out of memory while adding an end edge.\n");
             ok = 0;
         }
@@ -534,6 +652,14 @@ void graph_free(void)
 
     for (i = 0; i < VERTEX_SLOTS; i++) {
         struct Edge *edge = vertices[i].first;
+        struct TriEdge *bos = bos_first[i];
+
+        while (bos != NULL) {
+            struct TriEdge *bos_next = bos->next;
+            free(bos);
+            bos = bos_next;
+        }
+        bos_first[i] = NULL;
 
         while (edge != NULL) {
             struct Edge *next = edge->next;
@@ -561,6 +687,8 @@ void graph_free(void)
     transition_total = 0;
     tri_edge_count = 0;
     tri_transition_total = 0;
+    bos_edge_count = 0;
+    bos_transition_total = 0;
     dead_end_count = 0;
 }
 
@@ -615,6 +743,8 @@ void graph_print_stats(void)
     printf("Transitions (incl. END)     : %ld\n", transition_total);
     printf("Trigram edges               : %ld\n", tri_edge_count);
     printf("Trigram transitions         : %ld\n", tri_transition_total);
+    printf("BOS edges                   : %ld\n", bos_edge_count);
+    printf("BOS transitions             : %ld\n", bos_transition_total);
 
     printf("Max character out-degree    : %d", max_out_degree);
     if (vertex_count == 0) {
@@ -710,13 +840,12 @@ static const struct Edge *find_edge(int from, int to)
 }
 
 /*
- * 在二阶状态 (a,b) 对应的 TriEdge 子链表中线性扫描抽样。
- * 子树为空时返回 NULL，调用方回退到一阶模型。
+ * 在一个 TriEdge 链表（二阶状态或 BOS 状态）中线性扫描抽样。
+ * 链表为空时返回 NULL，调用方回退到一阶模型。
  */
-static const struct TriEdge *choose_next_tri_edge(
-    const struct Edge *state_edge, double *out_random)
+static const struct TriEdge *choose_next_tri_list(
+    const struct TriEdge *tri, double *out_random)
 {
-    const struct TriEdge *tri = state_edge->tri_first;
     const struct TriEdge *chosen = NULL;
     double cumulative = 0.0;
     double random_value;
@@ -790,7 +919,8 @@ void generate(int start_cp, int max_len)
         const struct TriEdge *tri_edge = NULL;
         double random_value = 0.0;
         int from;
-        int used_order2 = 0;
+        int used_tri = 0;
+        int tri_mode = 0; /* 1=BOS，2=二阶 */
 
         /* 死胡同：没有指向真实顶点的出边 */
         if (dead_end[current]) {
@@ -805,21 +935,29 @@ void generate(int start_cp, int max_len)
         from = current;
 
         /*
-         * 如果已经有了二字状态 (a,b)，优先从它挂着的三元组子链表
-         * 中采样第三个字 c；若没有子链表，则回退到一阶分布。
+         * 1. 如果已经有了二字状态 (a,b)，优先用二阶分布采样 c；
+         * 2. 如果当前是句子的第二个字，优先用 BOS 条件分布；
+         * 3. 否则回退到一阶分布。
          */
         if (state_edge != NULL && state_edge->tri_first != NULL) {
-            tri_edge = choose_next_tri_edge(state_edge, &random_value);
+            tri_edge = choose_next_tri_list(state_edge->tri_first, &random_value);
             if (tri_edge != NULL) {
-                used_order2 = 1;
+                used_tri = 1;
+                tri_mode = 2;
+            }
+        } else if (length == 1 && bos_first[current] != NULL) {
+            tri_edge = choose_next_tri_list(bos_first[current], &random_value);
+            if (tri_edge != NULL) {
+                used_tri = 1;
+                tri_mode = 1;
             }
         }
 
-        if (!used_order2) {
+        if (!used_tri) {
             edge = choose_next_edge(current, &random_value);
         }
 
-        if (!used_order2 && edge == NULL) {
+        if (!used_tri && edge == NULL) {
             if (generation_verbose) {
                 fprintf(stderr, "  no outgoing edge at %s, stop\n",
                         vertices[from].utf8);
@@ -829,12 +967,15 @@ void generate(int start_cp, int max_len)
 
         step++;
 
-        if (used_order2) {
+        if (used_tri) {
+            const char *mode_label = (tri_mode == 1) ? "BOS" : "order 2";
+
             if (tri_edge->to == END_VERTEX) {
                 if (generation_verbose) {
                     fprintf(stderr,
-                            "  step %d (order 2): %s -> END, prob=%.6f, u=%.6f\n",
+                            "  step %d (%s): %s -> END, prob=%.6f, u=%.6f\n",
                             step,
+                            mode_label,
                             vertices[from].utf8,
                             tri_edge->pw,
                             random_value);
@@ -849,8 +990,9 @@ void generate(int start_cp, int max_len)
 
             if (generation_verbose) {
                 fprintf(stderr,
-                        "  step %d (order 2): %s -> %s (U+%04lX), prob=%.6f, u=%.6f\n",
+                        "  step %d (%s): %s -> %s (U+%04lX), prob=%.6f, u=%.6f\n",
                         step,
+                        mode_label,
                         vertices[from].utf8,
                         vertices[current].utf8,
                         index_to_codepoint(current),
