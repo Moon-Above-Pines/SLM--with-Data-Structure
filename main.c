@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +27,7 @@ static void print_usage(const char *program)
             "Usage:\n"
             "  %s [corpus-file]\n"
             "  %s [corpus-file] --show U+XXXX ...\n"
-            "  %s [corpus-file] generate <start> <count> <max-len> [-v] [--seed N]\n"
+            "  %s [corpus-file] generate <start> <count> <max-len> [-v] [--seed N] [--temp alpha]\n"
             "  %s [corpus-file] best <start> <end>\n",
             program, program, program, program);
 }
@@ -145,6 +146,25 @@ static int parse_positive_int(const char *text, int *out_value)
     return 1;
 }
 
+/* 解析正实数（温度 alpha） */
+static int parse_positive_double(const char *text, double *out_value)
+{
+    char *end = NULL;
+    double value;
+
+    errno = 0;
+    value = strtod(text, &end);
+    if (text == end || *end != '\0' || errno != 0) {
+        return 0;
+    }
+    if (!(value > 0.0) || !isfinite(value)) {
+        return 0;
+    }
+
+    *out_value = value;
+    return 1;
+}
+
 /* 解析 rand()/srand() 使用的无符号种子 */
 static int parse_seed(const char *text, unsigned int *out_seed)
 {
@@ -178,6 +198,7 @@ int main(int argc, char *argv[])
     int sentence_count = 0;
     int max_len = 0;
     unsigned int seed = DEFAULT_SEED;
+    double temperature = 1.0;
     int verbose = 0;
     int i;
     unsigned long end_cp = 0;
@@ -261,7 +282,7 @@ int main(int argc, char *argv[])
         }
         argi += 3;
 
-        /* 剩余的选项：-v / --verbose、--seed N / -s N / --seed=N */
+        /* 剩余选项：-v / --verbose、--seed N / -s N / --seed=N、--temp alpha / -t alpha / --temp=alpha */
         while (argi < argc) {
             const char *option = argv[argi];
 
@@ -283,6 +304,25 @@ int main(int argc, char *argv[])
             } else if (strncmp(option, "--seed=", 7) == 0) {
                 if (!parse_seed(option + 7, &seed)) {
                     fprintf(stderr, "Invalid seed \"%s\".\n", option + 7);
+                    return 1;
+                }
+                argi++;
+            } else if (strcmp(option, "--temp") == 0 ||
+                       strcmp(option, "-t") == 0) {
+                if (argi + 1 >= argc) {
+                    fprintf(stderr, "Missing temperature after %s.\n", option);
+                    return 1;
+                }
+                if (!parse_positive_double(argv[argi + 1], &temperature)) {
+                    fprintf(stderr, "Invalid temperature \"%s\".\n",
+                            argv[argi + 1]);
+                    return 1;
+                }
+                argi += 2;
+            } else if (strncmp(option, "--temp=", 7) == 0) {
+                if (!parse_positive_double(option + 7, &temperature)) {
+                    fprintf(stderr, "Invalid temperature \"%s\".\n",
+                            option + 7);
                     return 1;
                 }
                 argi++;
@@ -353,11 +393,14 @@ int main(int argc, char *argv[])
             return 1;
         }
 
+        graph_apply_temperature(temperature);
+
         /*
          * 只在这里播种一次，之后所有句子共用同一条 rand() 序列。
          * 不要在每句开始时重新 srand，否则每句都会重复同样的随机序列。
          */
         srand(seed);
+        fprintf(stderr, "Temperature: %.6g\n", temperature);
         fprintf(stderr, "Seed: %u\n", seed);
 
         graph_set_generation_verbose(verbose);

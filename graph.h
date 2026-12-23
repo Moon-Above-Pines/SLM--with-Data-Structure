@@ -33,6 +33,7 @@ struct Edge {
     int to;
     long freq;
     double prob; /* normalize() 之后得到：freq / 起点的 out_total */
+    double pw;   /* 温度调整后的采样概率；prob 保留为原始概率 */
     struct Edge *next;
 };
 
@@ -56,6 +57,14 @@ void graph_free(void);
 
 /* 计算每条边的 prob = freq / 该边起点的 out_total */
 void normalize(void);
+
+/*
+ * 按温度 alpha 计算采样概率：
+ *     pw = prob^alpha / sum(prob^alpha)
+ * 只修改 Edge.pw，不破坏 Edge.prob。
+ * alpha 必须大于 0。
+ */
+void graph_apply_temperature(double alpha);
 
 /*
  * 打印：

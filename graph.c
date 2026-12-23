@@ -182,6 +182,7 @@ static int add_edge(int from, int to)
     edge->to = to;
     edge->freq = 1;
     edge->prob = 0.0;
+    edge->pw = 0.0;
     edge->next = NULL;
 
     if (tail == NULL) {
@@ -278,6 +279,50 @@ void normalize(void)
         for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
             edge->prob = (double)edge->freq /
                          (double)vertices[i].out_total;
+            edge->pw = edge->prob;
+        }
+    }
+}
+
+/*
+ * 温度调整：
+ *     pw_i = prob_i^alpha / sum(prob_j^alpha)
+ * 结束边也在这个分母中一起参与。
+ * 原始 prob 不变，方便重复换温度或继续使用 --show / 最可能路径。
+ */
+void graph_apply_temperature(double alpha)
+{
+    size_t i;
+
+    if (!(alpha > 0.0) || !isfinite(alpha)) {
+        /* 非法温度：退回原始概率，避免出现 NaN */
+        for (i = 0; i < VERTEX_SLOTS; i++) {
+            struct Edge *edge;
+            for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
+                edge->pw = edge->prob;
+            }
+        }
+        return;
+    }
+
+    for (i = 0; i < VERTEX_SLOTS; i++) {
+        struct Edge *edge;
+        double sum = 0.0;
+
+        for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
+            edge->pw = pow(edge->prob, alpha);
+            sum += edge->pw;
+        }
+
+        if (sum > 0.0) {
+            for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
+                edge->pw /= sum;
+            }
+        } else {
+            /* 极端情况下全部下溢为 0，退回原始概率 */
+            for (edge = vertices[i].first; edge != NULL; edge = edge->next) {
+                edge->pw = edge->prob;
+            }
         }
     }
 }
@@ -495,7 +540,7 @@ void graph_set_generation_verbose(int enabled)
 }
 
 /*
- * 在当前顶点的出边链表中线性扫描，按 prob 抽一条边。
+ * 在当前顶点的出边链表中线性扫描，按温度调整后的 pw 抽一条边。
  * 用 rand()/RAND_MAX 得到一个 [0,1] 上的数，累加概率并比较；
  * 不排序、不二分、不使用堆或优先队列。
  */
@@ -509,7 +554,7 @@ static const struct Edge *choose_next_edge(int index, double *out_random)
     *out_random = random_value;
 
     while (edge != NULL) {
-        cumulative += edge->prob;
+        cumulative += edge->pw;
         chosen = edge; /* 兜底：若浮点误差导致累加和略小于 1，选最后一条 */
         if (random_value < cumulative) {
             break;
@@ -595,7 +640,7 @@ void generate(int start_cp, int max_len)
                         "  step %d: %s -> END, prob=%.6f, u=%.6f\n",
                         step,
                         vertices[from].utf8,
-                        edge->prob,
+                        edge->pw,
                         random_value);
             }
             break;
@@ -613,7 +658,7 @@ void generate(int start_cp, int max_len)
                     vertices[from].utf8,
                     vertices[current].utf8,
                     index_to_codepoint(current),
-                    edge->prob,
+                    edge->pw,
                     random_value);
         }
     }
